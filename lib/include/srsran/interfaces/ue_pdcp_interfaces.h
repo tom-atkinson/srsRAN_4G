@@ -66,6 +66,12 @@ public:
   virtual void write_sdu(uint32_t eps_bearer_id, srsran::unique_byte_buffer_t sdu) = 0;
   ///< Allow GW to query if a radio bearer for a given EPS bearer ID is currently active
   virtual bool has_active_radio_bearer(uint32_t eps_bearer_id) = 0;
+
+  // Reverse mapping for downlink PDN selection.
+  virtual uint32_t get_eps_bearer_for_lcid(uint32_t)
+  {
+    return 0;
+  }
 };
 
 } // namespace srsue

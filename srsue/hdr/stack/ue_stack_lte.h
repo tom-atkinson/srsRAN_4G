@@ -171,6 +171,7 @@ public:
   // Interface for GW
   void write_sdu(uint32_t eps_bearer_id, srsran::unique_byte_buffer_t sdu) final;
   bool has_active_radio_bearer(uint32_t eps_bearer_id) final;
+  uint32_t get_eps_bearer_for_lcid(uint32_t lcid) override;
 
   // Interface for RRC
   tti_point get_current_tti() final { return current_tti; }

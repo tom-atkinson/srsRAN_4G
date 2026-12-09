@@ -25,12 +25,28 @@ public:
    */
   virtual int deactivate_eps_bearer(const uint32_t eps_bearer_id) = 0;
 
+  // Optional secondary IPv4 IMS PDN.
+  // Existing gateway implementations reject it by default.
+  virtual int setup_ims_if_addr(uint32_t eps_bearer_id, uint32_t ip_addr)
+  {
+    return -1;
+  }
+
+
   /**
    * Informs GW about new traffic flow templates and their associated EPS bearer ID
    * All TFT are applied to a dedicated EPS bearer that has a linked default bearer
    */
   virtual int apply_traffic_flow_template(const uint8_t&                                 eps_bearer_id,
                                           const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft) = 0;
+
+  virtual int apply_pdn_traffic_flow_template(
+      uint8_t eps_bearer_id,
+      uint8_t linked_eps_bearer_id,
+      const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft)
+  {
+    return apply_traffic_flow_template(eps_bearer_id, tft);
+  }
 
   typedef enum {
     TEST_LOOP_INACTIVE = 0,

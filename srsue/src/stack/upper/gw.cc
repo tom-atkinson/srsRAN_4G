@@ -1,3 +1,4 @@
+#include <poll.h>
 // SPDX-FileCopyrightText: Copyright (C) 2013-2026 Software Radio Systems Limited
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -66,9 +67,6 @@ void gw::stop()
     run_enable = false;
     if (if_up) {
       if_up = false;
-      if (running) {
-        thread_cancel();
-      }
 
       // Wait thread to exit gracefully otherwise might leave a mutex locked
       int cnt = 0;
@@ -82,6 +80,11 @@ void gw::stop()
     }
     // TODO: tear down TUN device?
   }
+  {
+    std::lock_guard<std::mutex> lock(gw_mutex);
+    close_ims_if_locked();
+  }
+
   if (mbsfn_sock_fd) {
     close(mbsfn_sock_fd);
   }
@@ -117,30 +120,68 @@ void gw::get_metrics(gw_metrics_t& m, const uint32_t nof_tti)
 *******************************************************************************/
 void gw::write_pdu(uint32_t lcid, srsran::unique_byte_buffer_t pdu)
 {
-  logger.info(pdu->msg, pdu->N_bytes, "RX PDU. Stack latency: %ld us", pdu->get_latency_us().count());
-  {
-    std::unique_lock<std::mutex> lock(gw_mutex);
-    dl_tput_bytes += pdu->N_bytes;
+  if (!pdu || pdu->N_bytes < 20) {
+    return;
   }
+
+  std::lock_guard<std::mutex> lock(gw_mutex);
+
   if (!if_up) {
-    if (run_enable) {
-      logger.warning("TUN/TAP not up - dropping gw RX message");
+    return;
+  }
+
+  int target_fd = tun_fd;
+  bool to_ims   = false;
+
+  if (ims_default_bearer_id != NOT_ASSIGNED) {
+    uint32_t bearer_id = stack->get_eps_bearer_for_lcid(lcid);
+
+    if (bearer_id < 5 || bearer_id > 15) {
+      logger.warning("Dropping downlink packet with unknown EPS bearer");
+      return;
     }
-  } else if (pdu->N_bytes < 20) {
-    // Packet not large enough to hold IPv4 Header
-    logger.warning("Packet to small to hold IPv4 header. Dropping packet with %d B", pdu->N_bytes);
-  } else {
-    // Only handle IPv4 and IPv6 packets
-    struct iphdr* ip_pkt = (struct iphdr*)pdu->msg;
-    if (ip_pkt->version == 4 || ip_pkt->version == 6) {
-      int n = write(tun_fd, pdu->msg, pdu->N_bytes);
-      if (n > 0 && (pdu->N_bytes != (uint32_t)n)) {
-        logger.warning("DL TUN/TAP write failure. Wanted to write %d B but only wrote %d B.", pdu->N_bytes, n);
-      }
-    } else {
-      logger.error("Unsupported IP version. Dropping packet with %d B", pdu->N_bytes);
+
+    uint32_t parent = bearer_id;
+
+    auto it = dedicated_bearer_parents.find(bearer_id);
+
+    if (it != dedicated_bearer_parents.end()) {
+      parent = it->second;
+    }
+
+    if (parent == static_cast<uint32_t>(ims_default_bearer_id)) {
+      target_fd = ims_tun_fd;
+      to_ims = true;
+    } else if (parent != static_cast<uint32_t>(default_eps_bearer_id)) {
+      logger.warning("Dropping downlink packet with unknown PDN");
+      return;
     }
   }
+
+  const auto* ip =
+      reinterpret_cast<const struct iphdr*>(pdu->msg);
+
+  if (ip->version == 4) {
+    if (to_ims && ntohl(ip->daddr) != ims_ip_addr) {
+      logger.warning("Dropping IMS packet with incorrect destination IP");
+      return;
+    }
+  } else if (ip->version != 6 || to_ims) {
+    return;
+  }
+
+  if (target_fd < 0) {
+    return;
+  }
+
+  int n = write(target_fd, pdu->msg, pdu->N_bytes);
+
+  if (n < 0 || static_cast<uint32_t>(n) != pdu->N_bytes) {
+    logger.warning("Downlink TUN write failed");
+    return;
+  }
+
+  dl_tput_bytes += pdu->N_bytes;
 }
 
 void gw::write_pdu_mch(uint32_t lcid, srsran::unique_byte_buffer_t pdu)
@@ -185,7 +226,6 @@ int gw::setup_if_addr(uint32_t eps_bearer_id, uint8_t pdn_type, uint32_t ip_addr
   // Make sure the worker thread is terminated before spawning a new one.
   if (running) {
     run_enable = false;
-    thread_cancel();
     wait_thread_finish();
   }
   if (pdn_type == LIBLTE_MME_PDN_TYPE_IPV4 || pdn_type == LIBLTE_MME_PDN_TYPE_IPV4V6) {
@@ -210,18 +250,179 @@ int gw::setup_if_addr(uint32_t eps_bearer_id, uint8_t pdn_type, uint32_t ip_addr
   return SRSRAN_SUCCESS;
 }
 
+void gw::close_ims_if_locked()
+{
+  ims_tft_matcher.reset();
+
+  for (auto it = dedicated_bearer_parents.begin();
+       it != dedicated_bearer_parents.end();) {
+    if (it->second == ims_default_bearer_id) {
+      it = dedicated_bearer_parents.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (ims_tun_fd >= 0) {
+    close(ims_tun_fd);
+  }
+
+  ims_tun_fd            = -1;
+  ims_default_bearer_id = NOT_ASSIGNED;
+  ims_ip_addr           = 0;
+}
+
+int gw::setup_ims_if_addr(uint32_t eps_bearer_id, uint32_t ip_addr)
+{
+  std::lock_guard<std::mutex> lock(gw_mutex);
+
+  if (!if_up ||
+      eps_bearer_id < 5 ||
+      eps_bearer_id > 15 ||
+      ip_addr == 0 ||
+      ip_addr == current_ip_addr ||
+      eps_bearer_id == static_cast<uint32_t>(default_eps_bearer_id) ||
+      args.tun_dev_name == "tun_ims") {
+    logger.error("Invalid secondary IMS gateway parameters");
+    return SRSRAN_ERROR;
+  }
+
+  if (ims_tun_fd >= 0) {
+    if (ims_default_bearer_id == static_cast<int32_t>(eps_bearer_id) &&
+        ims_ip_addr == ip_addr) {
+      return SRSRAN_SUCCESS;
+    }
+
+    logger.error("Secondary IMS gateway already configured");
+    return SRSRAN_ERROR;
+  }
+
+  int original_ns = -1;
+  int target_ns   = -1;
+
+  if (!args.netns.empty()) {
+    original_ns = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
+
+    std::string path = "/run/netns/" + args.netns;
+    target_ns = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+
+    if (original_ns < 0 ||
+        target_ns < 0 ||
+        setns(target_ns, CLONE_NEWNET) < 0) {
+      if (original_ns >= 0) {
+        close(original_ns);
+      }
+      if (target_ns >= 0) {
+        close(target_ns);
+      }
+
+      logger.error("Unable to enter IMS gateway network namespace");
+      return SRSRAN_ERROR;
+    }
+  }
+
+  int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  int ctl = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+  struct ifreq req = {};
+  strncpy(req.ifr_name, "tun_ims", IFNAMSIZ - 1);
+  req.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
+
+  bool ok = fd >= 0 && ctl >= 0;
+
+  if (ok) {
+    ok = ioctl(fd, TUNSETIFF, &req) == 0;
+  }
+
+  if (ok) {
+    req.ifr_addr.sa_family = AF_INET;
+    reinterpret_cast<struct sockaddr_in*>(&req.ifr_addr)
+        ->sin_addr.s_addr = htonl(ip_addr);
+
+    ok = ioctl(ctl, SIOCSIFADDR, &req) == 0;
+  }
+
+  if (ok) {
+    req.ifr_netmask.sa_family = AF_INET;
+    reinterpret_cast<struct sockaddr_in*>(&req.ifr_netmask)
+        ->sin_addr.s_addr = htonl(0xffffffffu);
+
+    ok = ioctl(ctl, SIOCSIFNETMASK, &req) == 0;
+  }
+
+  if (ok) {
+    ok = ioctl(ctl, SIOCGIFFLAGS, &req) == 0;
+  }
+
+  if (ok) {
+    req.ifr_flags |= IFF_UP;
+    ok = ioctl(ctl, SIOCSIFFLAGS, &req) == 0;
+  }
+
+  if (ctl >= 0) {
+    close(ctl);
+  }
+
+  if (original_ns >= 0) {
+    if (setns(original_ns, CLONE_NEWNET) < 0) {
+      logger.error("Unable to restore original network namespace");
+      ok = false;
+    }
+
+    close(original_ns);
+    close(target_ns);
+  }
+
+  if (!ok) {
+    if (fd >= 0) {
+      close(fd);
+    }
+
+    logger.error("Unable to configure secondary IMS tunnel");
+    return SRSRAN_ERROR;
+  }
+
+  ims_tun_fd            = fd;
+  ims_default_bearer_id = static_cast<int32_t>(eps_bearer_id);
+  ims_ip_addr           = ip_addr;
+
+  logger.info("IMS gateway configured: tun_ims, EPS bearer %u",
+              eps_bearer_id);
+
+  return SRSRAN_SUCCESS;
+}
+
 int gw::deactivate_eps_bearer(const uint32_t eps_bearer_id)
 {
   std::lock_guard<std::mutex> lock(gw_mutex);
 
+  if (ims_default_bearer_id != NOT_ASSIGNED &&
+      eps_bearer_id == static_cast<uint32_t>(ims_default_bearer_id)) {
+    close_ims_if_locked();
+    return SRSRAN_SUCCESS;
+  }
+
   // only deactivation of default bearer
   if (eps_bearer_id == static_cast<uint32_t>(default_eps_bearer_id)) {
     logger.debug("Deactivating EPS bearer %d", eps_bearer_id);
+    tft_matcher.reset();
+
+    for (auto it = dedicated_bearer_parents.begin();
+         it != dedicated_bearer_parents.end();) {
+      if (it->second == default_eps_bearer_id) {
+        it = dedicated_bearer_parents.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
     default_eps_bearer_id = NOT_ASSIGNED;
     return SRSRAN_SUCCESS;
   } else {
     // delete TFT template (if any) for this bearer
     tft_matcher.delete_tft_for_eps_bearer(eps_bearer_id);
+    ims_tft_matcher.delete_tft_for_eps_bearer(eps_bearer_id);
+    dedicated_bearer_parents.erase(eps_bearer_id);
     return SRSRAN_SUCCESS;
   }
 }
@@ -231,8 +432,64 @@ bool gw::is_running()
   return running;
 }
 
-int gw::apply_traffic_flow_template(const uint8_t& erab_id, const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft)
+int gw::apply_pdn_traffic_flow_template(
+    uint8_t eps_bearer_id,
+    uint8_t linked_eps_bearer_id,
+    const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft)
 {
+  std::lock_guard<std::mutex> lock(gw_mutex);
+
+  if (eps_bearer_id < 5 ||
+      eps_bearer_id > 15 ||
+      eps_bearer_id == default_eps_bearer_id ||
+      eps_bearer_id == ims_default_bearer_id ||
+      (linked_eps_bearer_id != default_eps_bearer_id &&
+       linked_eps_bearer_id != ims_default_bearer_id)) {
+    logger.error("Invalid dedicated EPS bearer association");
+    return SRSRAN_ERROR;
+  }
+
+  auto existing = dedicated_bearer_parents.find(eps_bearer_id);
+
+  if (existing != dedicated_bearer_parents.end() &&
+      existing->second != linked_eps_bearer_id) {
+    logger.error("Dedicated EPS bearer belongs to another PDN");
+    return SRSRAN_ERROR;
+  }
+
+  auto& matcher = linked_eps_bearer_id == ims_default_bearer_id
+                      ? ims_tft_matcher
+                      : tft_matcher;
+
+  int result = matcher.apply_traffic_flow_template(eps_bearer_id, tft);
+
+  if (result == SRSRAN_SUCCESS) {
+    dedicated_bearer_parents[eps_bearer_id] = linked_eps_bearer_id;
+  }
+
+  return result;
+}
+
+int gw::apply_traffic_flow_template(
+    const uint8_t& erab_id,
+    const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft)
+{
+  std::lock_guard<std::mutex> lock(gw_mutex);
+
+  auto parent = dedicated_bearer_parents.find(erab_id);
+
+  if (parent != dedicated_bearer_parents.end() &&
+      parent->second == ims_default_bearer_id) {
+    return ims_tft_matcher.apply_traffic_flow_template(erab_id, tft);
+  }
+
+  if (ims_default_bearer_id != NOT_ASSIGNED &&
+      parent == dedicated_bearer_parents.end() &&
+      erab_id != default_eps_bearer_id) {
+    logger.error("No PDN association for TFT modification");
+    return SRSRAN_ERROR;
+  }
+
   return tft_matcher.apply_traffic_flow_template(erab_id, tft);
 }
 
@@ -256,123 +513,155 @@ void gw::add_mch_port(uint32_t lcid, uint32_t port)
 /********************/
 void gw::run_thread()
 {
-  uint32 idx     = 0;
-  int32  N_bytes = 0;
-
-  srsran::unique_byte_buffer_t pdu = srsran::make_byte_buffer();
-  if (!pdu) {
-    logger.error("Couldn't allocate PDU in %s().", __FUNCTION__);
-    return;
-  }
-
-  const static uint32_t REGISTER_WAIT_TOUT = 40, SERVICE_WAIT_TOUT = 40; // 4 sec
-  uint32_t              register_wait = 0, service_wait = 0;
-
-  logger.info("GW IP packet receiver thread run_enable");
+  logger.info("GW multi-PDN receiver thread starting");
 
   running = true;
-  while (run_enable) {
-    // Read packet from TUN
-    if (SRSRAN_MAX_BUFFER_SIZE_BYTES - SRSRAN_BUFFER_HEADER_OFFSET > idx) {
-      N_bytes = read(tun_fd, &pdu->msg[idx], SRSRAN_MAX_BUFFER_SIZE_BYTES - SRSRAN_BUFFER_HEADER_OFFSET - idx);
-    } else {
-      logger.error("GW pdu buffer full - gw receive thread exiting.");
-      srsran::console("GW pdu buffer full - gw receive thread exiting.\n");
-      break;
-    }
-    logger.debug("Read %d bytes from TUN fd=%d, idx=%d", N_bytes, tun_fd, idx);
+  bool prefer_ims = false;
 
-    if (N_bytes <= 0) {
-      logger.error("Failed to read from TUN interface - gw receive thread exiting.");
-      srsran::console("Failed to read from TUN interface - gw receive thread exiting.\n");
+  while (run_enable) {
+    auto pdu = srsran::make_byte_buffer();
+
+    if (!pdu) {
+      usleep(10000);
+      continue;
+    }
+
+    uint8_t eps_bearer_id = 0;
+    int32_t parent_bearer = NOT_ASSIGNED;
+    bool    from_ims      = false;
+
+    {
+      std::unique_lock<std::mutex> lock(gw_mutex);
+
+      struct pollfd fds[2] = {};
+
+      fds[0].fd     = tun_fd;
+      fds[0].events = POLLIN;
+      fds[1].fd     = ims_tun_fd;
+      fds[1].events = POLLIN;
+
+      // Keep descriptor ownership stable during poll and read.
+      int ready = poll(fds, 2, 5);
+
+      if (ready <= 0 || !run_enable) {
+        continue;
+      }
+
+      // Alternate preference to avoid starving either PDN.
+
+
+      int selected = -1;
+
+      if (prefer_ims && (fds[1].revents & POLLIN)) {
+        selected = 1;
+      } else if (fds[0].revents & POLLIN) {
+        selected = 0;
+      } else if (fds[1].revents & POLLIN) {
+        selected = 1;
+      }
+
+      if (selected < 0) {
+        continue;
+      }
+
+      from_ims   = selected == 1;
+      prefer_ims = !from_ims;
+
+      parent_bearer = from_ims
+                          ? ims_default_bearer_id
+                          : default_eps_bearer_id;
+
+      int n = read(fds[selected].fd,
+                   pdu->msg,
+                   pdu->get_tailroom());
+
+      if (n < 20 || parent_bearer == NOT_ASSIGNED) {
+        continue;
+      }
+
+      pdu->N_bytes = n;
+
+      const auto* ip = reinterpret_cast<const struct iphdr*>(pdu->msg);
+
+      if (ip->version == 4) {
+        if (ip->ihl < 5 ||
+            static_cast<uint32_t>(ip->ihl * 4) > pdu->N_bytes ||
+            ntohs(ip->tot_len) != pdu->N_bytes) {
+          continue;
+        }
+
+        if (from_ims && ntohl(ip->saddr) != ims_ip_addr) {
+          logger.warning("Dropping IMS packet with incorrect source IP");
+          continue;
+        }
+      } else if (ip->version == 6 && !from_ims) {
+        if (pdu->N_bytes < 40) {
+          continue;
+        }
+
+        const auto* ip6 =
+            reinterpret_cast<const struct ipv6hdr*>(pdu->msg);
+
+        if (static_cast<uint32_t>(ntohs(ip6->payload_len)) + 40 !=
+            pdu->N_bytes) {
+          continue;
+        }
+      } else {
+        continue;
+      }
+
+      eps_bearer_id = static_cast<uint8_t>(parent_bearer);
+
+      auto& matcher = from_ims ? ims_tft_matcher : tft_matcher;
+      matcher.check_tft_filter_match(pdu, eps_bearer_id);
+    }
+
+    // Never hold the gateway mutex while waiting for RRC service.
+    if (!stack->has_active_radio_bearer(eps_bearer_id)) {
+      stack->start_service_request();
+
+      for (unsigned i = 0;
+           i < 40 && run_enable &&
+           !stack->has_active_radio_bearer(eps_bearer_id);
+           ++i) {
+        usleep(100000);
+      }
+    }
+
+    if (!run_enable) {
       break;
     }
 
     {
-      std::unique_lock<std::mutex> lock(gw_mutex);
-      // Check if IP version makes sense and get packtet length
-      struct iphdr*   ip_pkt  = (struct iphdr*)pdu->msg;
-      struct ipv6hdr* ip6_pkt = (struct ipv6hdr*)pdu->msg;
-      uint16_t        pkt_len = 0;
-      pdu->N_bytes            = idx + N_bytes;
-      if (ip_pkt->version == 4) {
-        pkt_len = ntohs(ip_pkt->tot_len);
-      } else if (ip_pkt->version == 6) {
-        pkt_len = ntohs(ip6_pkt->payload_len) + 40;
-      } else {
-        logger.error(pdu->msg, pdu->N_bytes, "Unsupported IP version. Dropping packet.");
+      std::lock_guard<std::mutex> lock(gw_mutex);
+
+      const int32_t current_parent = from_ims
+                                         ? ims_default_bearer_id
+                                         : default_eps_bearer_id;
+
+      if (current_parent != parent_bearer ||
+          !stack->has_active_radio_bearer(eps_bearer_id)) {
         continue;
       }
-      logger.debug("IPv%d packet total length: %d Bytes", int(ip_pkt->version), pkt_len);
 
-      // Check if entire packet was received
-      if (pkt_len == pdu->N_bytes) {
-        logger.info(pdu->msg, pdu->N_bytes, "TX PDU");
+      if (eps_bearer_id != parent_bearer) {
+        auto it = dedicated_bearer_parents.find(eps_bearer_id);
 
-        // Make sure UE is attached and has default EPS bearer activated
-        while (run_enable && default_eps_bearer_id == NOT_ASSIGNED && register_wait < REGISTER_WAIT_TOUT) {
-          if (!register_wait) {
-            logger.info("UE is not attached, waiting for NAS attach (%d/%d)", register_wait, REGISTER_WAIT_TOUT);
-          }
-          lock.unlock();
-          std::this_thread::sleep_for(std::chrono::microseconds(100));
-          lock.lock();
-          register_wait++;
-        }
-        register_wait = 0;
-
-        // If we are still not attached by this stage, drop packet
-        if (run_enable && default_eps_bearer_id == NOT_ASSIGNED) {
+        if (it == dedicated_bearer_parents.end() ||
+            it->second != parent_bearer) {
           continue;
         }
-
-        if (!run_enable) {
-          break;
-        }
-
-        // Beyond this point we should have a activated default EPS bearer
-        srsran_assert(default_eps_bearer_id != NOT_ASSIGNED, "Default EPS bearer not activated");
-
-        uint8_t eps_bearer_id = default_eps_bearer_id;
-        tft_matcher.check_tft_filter_match(pdu, eps_bearer_id);
-
-        // Wait for service request if necessary
-        while (run_enable && !stack->has_active_radio_bearer(eps_bearer_id) && service_wait < SERVICE_WAIT_TOUT) {
-          if (!service_wait) {
-            logger.info(
-                "UE does not have service, waiting for NAS service request (%d/%d)", service_wait, SERVICE_WAIT_TOUT);
-            stack->start_service_request();
-          }
-          usleep(100000);
-          service_wait++;
-        }
-        service_wait = 0;
-
-        // Quit before writing packet if necessary
-        if (!run_enable) {
-          break;
-        }
-
-        // Send PDU directly to PDCP
-        pdu->set_timestamp();
-        ul_tput_bytes += pdu->N_bytes;
-        stack->write_sdu(eps_bearer_id, std::move(pdu));
-        do {
-          pdu = srsran::make_byte_buffer();
-          if (!pdu) {
-            logger.error("Fatal Error: Couldn't allocate PDU in run_thread().");
-            usleep(100000);
-          }
-        } while (!pdu);
-        idx = 0;
-      } else {
-        idx += N_bytes;
-        logger.debug("Entire packet not read from socket. Total Length %d, N_Bytes %d.", ip_pkt->tot_len, pdu->N_bytes);
       }
-    } // end of holdering gw_mutex
+
+      pdu->set_timestamp();
+      ul_tput_bytes += pdu->N_bytes;
+
+      stack->write_sdu(eps_bearer_id, std::move(pdu));
+    }
   }
+
   running = false;
-  logger.info("GW IP receiver thread exiting.");
+  logger.info("GW multi-PDN receiver thread exiting");
 }
 
 /**************************/
@@ -402,7 +691,7 @@ int gw::init_if(char* err_str)
   }
 
   // Construct the TUN device
-  tun_fd = open("/dev/net/tun", O_RDWR);
+  tun_fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
   logger.info("TUN file descriptor = %d", tun_fd);
   if (0 > tun_fd) {
     err_str = strerror(errno);

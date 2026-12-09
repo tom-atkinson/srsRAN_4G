@@ -13,6 +13,7 @@
 #include "srsran/srslog/srslog.h"
 #include "tft_packet_filter.h"
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -47,8 +48,14 @@ public:
 
   // NAS interface
   int  setup_if_addr(uint32_t eps_bearer_id, uint8_t pdn_type, uint32_t ip_addr, uint8_t* ipv6_if_addr, char* err_str);
+  int  setup_ims_if_addr(uint32_t eps_bearer_id, uint32_t ip_addr) override;
   int  deactivate_eps_bearer(const uint32_t eps_bearer_id);
   int  apply_traffic_flow_template(const uint8_t& eps_bearer_id, const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft);
+  int apply_pdn_traffic_flow_template(
+      uint8_t eps_bearer_id,
+      uint8_t linked_eps_bearer_id,
+      const LIBLTE_MME_TRAFFIC_FLOW_TEMPLATE_STRUCT* tft) override;
+
   void set_test_loop_mode(const test_loop_mode_state_t mode, const uint32_t ip_pdu_delay_ms);
 
   // RRC interface
@@ -74,6 +81,13 @@ private:
   int32_t          default_eps_bearer_id = NOT_ASSIGNED;
   std::mutex       gw_mutex;
 
+  // Independent secondary IPv4 IMS PDN.
+  int32_t  ims_tun_fd            = -1;
+  int32_t  ims_default_bearer_id = NOT_ASSIGNED;
+  uint32_t ims_ip_addr           = 0;
+
+  void close_ims_if_locked();
+
   srslog::basic_logger& logger;
 
   uint32_t current_ip_addr = 0;
@@ -97,6 +111,10 @@ private:
 
   // TFT
   tft_pdu_matcher tft_matcher;
+  tft_pdu_matcher ims_tft_matcher{logger};
+
+  // Dedicated EPS bearer to parent default bearer mapping.
+  std::map<uint8_t, uint8_t> dedicated_bearer_parents;
 };
 
 } // namespace srsue

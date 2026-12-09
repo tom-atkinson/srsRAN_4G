@@ -432,6 +432,18 @@ bool ue_stack_lte::has_active_radio_bearer(uint32_t eps_bearer_id)
   return bearers.has_active_radio_bearer(eps_bearer_id);
 }
 
+uint32_t ue_stack_lte::get_eps_bearer_for_lcid(uint32_t lcid)
+{
+  const auto bearer = bearers.get_lcid_bearer(lcid);
+
+  if (!bearer.is_valid() ||
+      bearer.rat != srsran_rat_t::lte) {
+    return 0;
+  }
+
+  return bearer.eps_bearer_id;
+}
+
 void ue_stack_lte::reset_eps_bearers()
 {
   bearers.reset();

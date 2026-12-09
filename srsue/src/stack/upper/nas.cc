@@ -157,6 +157,7 @@ void nas::clear_eps_bearer()
     gw->deactivate_eps_bearer(bearer.second.eps_bearer_id);
   }
   eps_bearer.clear();
+  ims_pdn = {};
 }
 
 /*******************************************************************************
@@ -548,6 +549,12 @@ void nas::write_pdu(uint32_t lcid, unique_byte_buffer_t pdu)
       break;
     case LIBLTE_MME_MSG_TYPE_DETACH_REQUEST:
       parse_detach_request(lcid, std::move(pdu));
+      break;
+    case LIBLTE_MME_MSG_TYPE_ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST:
+      parse_ims_default_bearer_request(std::move(pdu));
+      break;
+    case LIBLTE_MME_MSG_TYPE_PDN_CONNECTIVITY_REJECT:
+      parse_ims_pdn_connectivity_reject(std::move(pdu));
       break;
     case LIBLTE_MME_MSG_TYPE_ACTIVATE_DEDICATED_EPS_BEARER_CONTEXT_REQUEST:
       parse_activate_dedicated_eps_bearer_context_request(lcid, std::move(pdu));
@@ -990,6 +997,13 @@ void nas::parse_attach_accept(uint32_t lcid, unique_byte_buffer_t pdu)
 
       // send attach complete
       send_attach_complete(transaction_id, bearer.eps_bearer_id);
+
+      // Establish the optional secondary IMS PDN after attachment.
+      if (!cfg.ims_apn_name.empty()) {
+        if (!send_ims_pdn_connectivity_request()) {
+          logger.warning("Unable to initiate secondary IMS PDN");
+        }
+      }
     } else {
       // bearer already exists (perhaps the attach complete got lost and this is a retx?)
       // TODO: what are we supposed to do in this case?
@@ -1384,7 +1398,14 @@ void nas::parse_activate_dedicated_eps_bearer_context_request(uint32_t lcid, uni
   }
 
   // apply packet filters to GW
-  gw->apply_traffic_flow_template(request.eps_bearer_id, tft);
+  if (gw->apply_pdn_traffic_flow_template(
+          request.eps_bearer_id,
+          request.linked_eps_bearer_id,
+          tft) != SRSRAN_SUCCESS) {
+    eps_bearer.erase(request.eps_bearer_id);
+    logger.error("Unable to configure dedicated EPS bearer TFT");
+    return;
+  }
 
   send_activate_dedicated_eps_bearer_context_accept(request.proc_transaction_id, request.eps_bearer_id);
 }
@@ -1409,9 +1430,29 @@ void nas::parse_deactivate_eps_bearer_context_request(unique_byte_buffer_t pdu)
     return;
   }
 
-  // remove bearer
-  eps_bearer_map_t::iterator it = eps_bearer.find(request.eps_bearer_id);
+  // Remove dedicated bearers belonging to a released default PDN.
+  auto it = eps_bearer.find(request.eps_bearer_id);
+
+  if (it->second.type == DEFAULT_EPS_BEARER) {
+    for (auto child = eps_bearer.begin();
+         child != eps_bearer.end();) {
+      if (child->second.type == DEDICATED_EPS_BEARER &&
+          child->second.linked_eps_bearer_id == request.eps_bearer_id) {
+        gw->deactivate_eps_bearer(child->first);
+        child = eps_bearer.erase(child);
+      } else {
+        ++child;
+      }
+    }
+  }
+
   eps_bearer.erase(it);
+
+  if (ims_pdn.state == ims_pdn_state_t::active &&
+      request.eps_bearer_id == ims_pdn.default_bearer_id) {
+    ims_pdn = {};
+    logger.info("IMS PDN released");
+  }
 
   // inform GW about removed EPS bearer
   gw->deactivate_eps_bearer(request.eps_bearer_id);
@@ -1657,6 +1698,290 @@ void nas::gen_service_request(srsran::unique_byte_buffer_t& msg)
   }
   set_k_enb_count(ctxt_base.tx_count);
   ctxt_base.tx_count++;
+}
+
+bool nas::send_protected_esm(const LIBLTE_BYTE_MSG_STRUCT& esm)
+{
+  constexpr uint32_t header_len = 6;
+
+  if (!have_ctxt || !rrc->is_connected()) {
+    logger.warning("Cannot send standalone ESM without an active NAS context and RRC connection");
+    return false;
+  }
+
+  if (current_sec_hdr != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY &&
+      current_sec_hdr != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_AND_CIPHERED) {
+    logger.error("Invalid security header for standalone ESM");
+    return false;
+  }
+
+  unique_byte_buffer_t pdu = srsran::make_byte_buffer();
+
+  if (!pdu || esm.N_bytes < 3 ||
+      esm.N_bytes > pdu->get_tailroom() ||
+      pdu->get_tailroom() - esm.N_bytes < header_len) {
+    logger.error("Invalid standalone ESM buffer");
+    return false;
+  }
+
+  memset(pdu->msg, 0, header_len);
+
+  pdu->msg[0] =
+      (current_sec_hdr << 4u) |
+      LIBLTE_MME_PD_EPS_MOBILITY_MANAGEMENT;
+
+  pdu->msg[5] = ctxt_base.tx_count & 0xffu;
+
+  memcpy(pdu->msg + header_len, esm.msg, esm.N_bytes);
+  pdu->N_bytes = header_len + esm.N_bytes;
+
+  if (pcap != nullptr) {
+    pcap->write_nas(pdu->msg, pdu->N_bytes);
+  }
+
+  if (apply_security_config(pdu, current_sec_hdr)) {
+    logger.error("Error applying standalone ESM security");
+    return false;
+  }
+
+  rrc->write_sdu(std::move(pdu));
+  ctxt_base.tx_count++;
+
+  return true;
+}
+
+void nas::parse_ims_pdn_connectivity_reject(srsran::unique_byte_buffer_t pdu)
+{
+  LIBLTE_MME_PDN_CONNECTIVITY_REJECT_MSG_STRUCT reject = {};
+
+  ctxt_base.rx_count++;
+
+  if (liblte_mme_unpack_pdn_connectivity_reject_msg(
+          (LIBLTE_BYTE_MSG_STRUCT*)pdu.get(),
+          &reject) != LIBLTE_SUCCESS) {
+    logger.error("Unable to decode PDN Connectivity Reject");
+    return;
+  }
+
+  if (ims_pdn.state != ims_pdn_state_t::connecting ||
+      reject.proc_transaction_id != ims_pdn.pti) {
+    logger.warning("Unexpected PDN Connectivity Reject");
+    return;
+  }
+
+  ims_pdn.state             = ims_pdn_state_t::rejected;
+  ims_pdn.reject_cause      = reject.esm_cause;
+  ims_pdn.default_bearer_id = 0;
+  ims_pdn.ipv4_addr         = 0;
+
+  logger.warning("IMS PDN rejected: PTI=%u, cause=%u",
+                 reject.proc_transaction_id,
+                 reject.esm_cause);
+}
+
+bool nas::send_ims_default_bearer_accept(uint8_t pti, uint8_t ebi)
+{
+  LIBLTE_MME_ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_ACCEPT_MSG_STRUCT accept = {};
+  LIBLTE_BYTE_MSG_STRUCT esm = {};
+
+  accept.proc_transaction_id = pti;
+  accept.eps_bearer_id = ebi;
+
+  if (liblte_mme_pack_activate_default_eps_bearer_context_accept_msg(
+          &accept, &esm) != LIBLTE_SUCCESS) {
+    return false;
+  }
+
+  return send_protected_esm(esm);
+}
+
+bool nas::send_ims_default_bearer_reject(
+    uint8_t pti, uint8_t ebi, uint8_t cause)
+{
+  LIBLTE_MME_ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REJECT_MSG_STRUCT reject = {};
+  LIBLTE_BYTE_MSG_STRUCT esm = {};
+
+  reject.proc_transaction_id = pti;
+  reject.eps_bearer_id = ebi;
+  reject.esm_cause = cause;
+
+  if (liblte_mme_pack_activate_default_eps_bearer_context_reject_msg(
+          &reject, &esm) != LIBLTE_SUCCESS) {
+    return false;
+  }
+
+  return send_protected_esm(esm);
+}
+
+void nas::parse_ims_default_bearer_request(unique_byte_buffer_t pdu)
+{
+  LIBLTE_MME_ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST_MSG_STRUCT request = {};
+
+  ctxt_base.rx_count++;
+
+  if (liblte_mme_unpack_activate_default_eps_bearer_context_request_msg(
+          (LIBLTE_BYTE_MSG_STRUCT*)pdu.get(),
+          &request) != LIBLTE_SUCCESS) {
+    logger.error("Unable to decode standalone default bearer request");
+    return;
+  }
+
+  const uint8_t pti = request.proc_transaction_id;
+  const uint8_t ebi = request.eps_bearer_id;
+
+  if (cfg.ims_apn_name.empty() ||
+      pti != ims_pdn.pti ||
+      (ims_pdn.state != ims_pdn_state_t::connecting &&
+       ims_pdn.state != ims_pdn_state_t::active)) {
+    send_ims_default_bearer_reject(
+        pti, ebi,
+        LIBLTE_MME_ESM_CAUSE_PTI_MISMATCH);
+    return;
+  }
+
+  auto reject = [&](uint8_t cause) {
+    if (ims_pdn.state == ims_pdn_state_t::connecting) {
+      ims_pdn.state = ims_pdn_state_t::rejected;
+      ims_pdn.reject_cause = cause;
+    }
+
+    send_ims_default_bearer_reject(pti, ebi, cause);
+  };
+
+  const std::string apn(
+      request.apn.apn,
+      strnlen(request.apn.apn, sizeof(request.apn.apn)));
+
+  if (apn != cfg.ims_apn_name) {
+    reject(LIBLTE_MME_ESM_CAUSE_UNKNOWN_OR_MISSING_APN);
+    return;
+  }
+
+  if (request.pdn_addr.pdn_type != LIBLTE_MME_PDN_TYPE_IPV4) {
+    reject(LIBLTE_MME_ESM_CAUSE_UNKNOWN_PDN_TYPE);
+    return;
+  }
+
+  uint32_t address = 0;
+
+  for (unsigned i = 0; i < 4; ++i) {
+    address = (address << 8u) |
+              static_cast<uint32_t>(request.pdn_addr.addr[i]);
+  }
+
+  if (address == 0 || address == ip_addr) {
+    reject(LIBLTE_MME_ESM_CAUSE_INVALID_MANDATORY_INFORMATION);
+    return;
+  }
+
+  // A retransmitted activation must not recreate the tunnel.
+  if (ims_pdn.state == ims_pdn_state_t::active) {
+    if (ebi == ims_pdn.default_bearer_id &&
+        address == ims_pdn.ipv4_addr) {
+      send_ims_default_bearer_accept(pti, ebi);
+    } else {
+      reject(LIBLTE_MME_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
+    }
+    return;
+  }
+
+  if (ebi < 5 || ebi > 15 ||
+      eps_bearer.find(ebi) != eps_bearer.end()) {
+    reject(LIBLTE_MME_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
+    return;
+  }
+
+  if (gw->setup_ims_if_addr(ebi, address) != SRSRAN_SUCCESS) {
+    reject(LIBLTE_MME_ESM_CAUSE_INSUFFICIENT_RESOURCES);
+    return;
+  }
+
+  eps_bearer_t bearer = {};
+  bearer.type = DEFAULT_EPS_BEARER;
+  bearer.eps_bearer_id = ebi;
+
+  if (!eps_bearer.insert(
+          eps_bearer_map_pair_t(ebi, bearer)).second) {
+    gw->deactivate_eps_bearer(ebi);
+    reject(LIBLTE_MME_ESM_CAUSE_INSUFFICIENT_RESOURCES);
+    return;
+  }
+
+  if (!send_ims_default_bearer_accept(pti, ebi)) {
+    gw->deactivate_eps_bearer(ebi);
+    eps_bearer.erase(ebi);
+    ims_pdn = {};
+    logger.error("Unable to acknowledge IMS default bearer");
+    return;
+  }
+
+  ims_pdn.state = ims_pdn_state_t::active;
+  ims_pdn.default_bearer_id = ebi;
+  ims_pdn.ipv4_addr = address;
+  ims_pdn.reject_cause = 0;
+
+  logger.info("IMS PDN active: APN=%s, EBI=%u, IP=%u.%u.%u.%u",
+              cfg.ims_apn_name.c_str(),
+              ebi,
+              request.pdn_addr.addr[0],
+              request.pdn_addr.addr[1],
+              request.pdn_addr.addr[2],
+              request.pdn_addr.addr[3]);
+}
+
+bool nas::send_ims_pdn_connectivity_request()
+{
+  if (cfg.ims_apn_name.empty() ||
+      ims_pdn.state != ims_pdn_state_t::inactive) {
+    return false;
+  }
+
+  if (state.get_state() != emm_state_t::state_t::registered) {
+    return false;
+  }
+
+  LIBLTE_MME_PDN_CONNECTIVITY_REQUEST_MSG_STRUCT request = {};
+
+  if (cfg.ims_apn_name == cfg.apn_name ||
+      cfg.ims_apn_name.size() >= sizeof(request.apn.apn) ||
+      cfg.ims_apn_name.size() > 100) {
+    logger.error("Invalid secondary IMS APN");
+    return false;
+  }
+
+  request.eps_bearer_id       = 0;
+  request.proc_transaction_id = ims_pdn.pti;
+  request.request_type        = LIBLTE_MME_REQUEST_TYPE_INITIAL_REQUEST;
+  request.pdn_type            = LIBLTE_MME_PDN_TYPE_IPV4;
+
+  request.apn_present = true;
+
+  memcpy(request.apn.apn,
+         cfg.ims_apn_name.c_str(),
+         cfg.ims_apn_name.size() + 1);
+
+  request.esm_info_transfer_flag_present = false;
+  request.protocol_cnfg_opts_present     = false;
+  request.device_properties_present     = false;
+
+  LIBLTE_BYTE_MSG_STRUCT esm = {};
+
+  if (liblte_mme_pack_pdn_connectivity_request_msg(
+          &request, &esm) != LIBLTE_SUCCESS) {
+    logger.error("Error encoding IMS PDN Connectivity Request");
+    return false;
+  }
+
+  logger.info("Requesting secondary IMS PDN: APN=%s, PTI=%u",
+              cfg.ims_apn_name.c_str(),
+              request.proc_transaction_id);
+
+  if (!send_protected_esm(esm)) {
+    return false;
+  }
+
+  ims_pdn.state = ims_pdn_state_t::connecting;
+  return true;
 }
 
 void nas::gen_pdn_connectivity_request(LIBLTE_BYTE_MSG_STRUCT* msg)

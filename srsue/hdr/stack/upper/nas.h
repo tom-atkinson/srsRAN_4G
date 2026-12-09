@@ -99,6 +99,24 @@ private:
   typedef std::pair<uint8_t, eps_bearer_t> eps_bearer_map_pair_t;
   eps_bearer_map_t                         eps_bearer;
 
+  enum class ims_pdn_state_t {
+    inactive,
+    connecting,
+    active,
+    rejected
+  };
+
+  struct ims_pdn_context_t {
+    ims_pdn_state_t state             = ims_pdn_state_t::inactive;
+    uint8_t         pti               = 2;
+    uint8_t         default_bearer_id = 0;
+    uint32_t        ipv4_addr         = 0;
+    uint8_t         reject_cause      = 0;
+  };
+
+  ims_pdn_context_t ims_pdn;
+
+
   bool    have_guti       = false;
   bool    have_ctxt       = false;
   bool    auth_request    = false;
@@ -187,6 +205,13 @@ private:
   void send_authentication_response(const uint8_t* res, const size_t res_len);
   void send_authentication_failure(const uint8_t cause, const uint8_t* auth_fail_param);
   void gen_pdn_connectivity_request(LIBLTE_BYTE_MSG_STRUCT* msg);
+  bool send_protected_esm(const LIBLTE_BYTE_MSG_STRUCT& esm);
+  bool send_ims_pdn_connectivity_request();
+  void parse_ims_default_bearer_request(srsran::unique_byte_buffer_t pdu);
+  bool send_ims_default_bearer_accept(uint8_t pti, uint8_t ebi);
+  bool send_ims_default_bearer_reject(uint8_t pti, uint8_t ebi, uint8_t cause);
+
+  void parse_ims_pdn_connectivity_reject(srsran::unique_byte_buffer_t pdu);
   void send_security_mode_reject(uint8_t cause);
   void send_attach_request();
   void send_detach_request(bool switch_off);
