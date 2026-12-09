@@ -185,6 +185,7 @@ imei = 353490069873319
 [nas]
 #apn = internetinternet
 #apn_protocol = ipv4
+#ims_apn =
 #user = srsuser
 #pass = srspass
 #force_imsi_attach = false
