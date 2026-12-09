@@ -1756,8 +1756,36 @@ void nas::parse_ims_pdn_connectivity_reject(srsran::unique_byte_buffer_t pdu)
 
   ctxt_base.rx_count++;
 
+  constexpr uint32_t security_header_len = 6;
+  LIBLTE_BYTE_MSG_STRUCT esm = {};
+
+  if (pdu->N_bytes < security_header_len + 4 ||
+      (pdu->msg[0] & 0x0f) != LIBLTE_MME_PD_EPS_MOBILITY_MANAGEMENT ||
+      ((pdu->msg[0] >> 4) != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY &&
+       (pdu->msg[0] >> 4) != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_AND_CIPHERED)) {
+    logger.error("Invalid protected standalone ESM message");
+    return;
+  }
+
+  esm.N_bytes = pdu->N_bytes - security_header_len;
+
+  if (esm.N_bytes > sizeof(esm.msg)) {
+    logger.error("Standalone ESM message exceeds buffer");
+    return;
+  }
+
+  memcpy(esm.msg,
+         pdu->msg + security_header_len,
+         esm.N_bytes);
+
+  if ((esm.msg[0] & 0x0f) != LIBLTE_MME_PD_EPS_SESSION_MANAGEMENT ||
+      esm.msg[2] != LIBLTE_MME_MSG_TYPE_PDN_CONNECTIVITY_REJECT) {
+    logger.error("Unexpected standalone ESM message");
+    return;
+  }
+
   if (liblte_mme_unpack_pdn_connectivity_reject_msg(
-          (LIBLTE_BYTE_MSG_STRUCT*)pdu.get(),
+          &esm,
           &reject) != LIBLTE_SUCCESS) {
     logger.error("Unable to decode PDN Connectivity Reject");
     return;
@@ -1819,8 +1847,36 @@ void nas::parse_ims_default_bearer_request(unique_byte_buffer_t pdu)
 
   ctxt_base.rx_count++;
 
+  constexpr uint32_t security_header_len = 6;
+  LIBLTE_BYTE_MSG_STRUCT esm = {};
+
+  if (pdu->N_bytes < security_header_len + 6 ||
+      (pdu->msg[0] & 0x0f) != LIBLTE_MME_PD_EPS_MOBILITY_MANAGEMENT ||
+      ((pdu->msg[0] >> 4) != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY &&
+       (pdu->msg[0] >> 4) != LIBLTE_MME_SECURITY_HDR_TYPE_INTEGRITY_AND_CIPHERED)) {
+    logger.error("Invalid protected standalone ESM message");
+    return;
+  }
+
+  esm.N_bytes = pdu->N_bytes - security_header_len;
+
+  if (esm.N_bytes > sizeof(esm.msg)) {
+    logger.error("Standalone ESM message exceeds buffer");
+    return;
+  }
+
+  memcpy(esm.msg,
+         pdu->msg + security_header_len,
+         esm.N_bytes);
+
+  if ((esm.msg[0] & 0x0f) != LIBLTE_MME_PD_EPS_SESSION_MANAGEMENT ||
+      esm.msg[2] != LIBLTE_MME_MSG_TYPE_ACTIVATE_DEFAULT_EPS_BEARER_CONTEXT_REQUEST) {
+    logger.error("Unexpected standalone ESM message");
+    return;
+  }
+
   if (liblte_mme_unpack_activate_default_eps_bearer_context_request_msg(
-          (LIBLTE_BYTE_MSG_STRUCT*)pdu.get(),
+          &esm,
           &request) != LIBLTE_SUCCESS) {
     logger.error("Unable to decode standalone default bearer request");
     return;
